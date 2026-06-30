@@ -1,0 +1,42 @@
+diff --git a/user.go b/user.go
+index 7b53d11..5020166 100644
+--- a/user.go
++++ b/user.go
+@@ -480,13 +480,19 @@ func (cli *Client) GetUserDevices(ctx context.Context, jids []types.JID) ([]type
+ 		}
+ 	}
+ 	if len(jidsToSync) > 0 {
++		// Query the LID alongside the device list so that the PN->LID mapping is
++		// populated for cold contacts. generateCsToken (called right after this
++		// in the send path) needs the mapping to derive a cstoken; without it the
++		// server rejects 1:1 sends to never-contacted numbers with error 463.
+ 		list, err := cli.usync(ctx, jidsToSync, "query", "message", []waBinary.Node{
+ 			{Tag: "devices", Attrs: waBinary.Attrs{"version": "2"}},
++			{Tag: "lid"},
+ 		})
+ 		if err != nil {
+ 			return nil, err
+ 		}
+ 
++		lidMappings := make([]store.LIDMapping, 0, len(jidsToSync))
+ 		for _, user := range list.GetChildren() {
+ 			jid, jidOK := user.Attrs["jid"].(types.JID)
+ 			if user.Tag != "user" || !jidOK {
+@@ -495,6 +501,17 @@ func (cli *Client) GetUserDevices(ctx context.Context, jids []types.JID) ([]type
+ 			userDevices := parseDeviceList(jid, user.GetChildByTag("devices"))
+ 			cli.userDevicesCache[jid] = deviceCache{devices: userDevices, dhash: participantListHashV2(userDevices)}
+ 			devices = append(devices, userDevices...)
++
++			lidTag := user.GetChildByTag("lid")
++			lid := lidTag.AttrGetter().OptionalJIDOrEmpty("val")
++			if !lid.IsEmpty() {
++				lidMappings = append(lidMappings, store.LIDMapping{PN: jid, LID: lid})
++			}
++		}
++		if len(lidMappings) > 0 {
++			if err := cli.Store.LIDs.PutManyLIDMappings(ctx, lidMappings); err != nil {
++				cli.Log.Warnf("Failed to store LID mappings from device usync: %v", err)
++			}
+ 		}
+ 	}
+ 

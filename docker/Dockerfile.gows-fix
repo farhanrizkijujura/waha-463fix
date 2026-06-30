@@ -1,0 +1,60 @@
+# Derived image: official public WAHA (full edition) with ONLY the GOWS engine
+# binary patched to fix error 463 on cold contacts.
+#
+# Why a derived image instead of building WAHA from source:
+#   - The public `devlikeapro/waha` image is the full edition (all former "Plus"
+#     features), but its app source (src/plus) is not in the public git repo, so
+#     it can't be rebuilt from source here.
+#   - The 463 fix lives entirely in the GOWS binary (whatsmeow), and the gRPC
+#     proto between WAHA and the binary is unchanged — so swapping just the
+#     binary is safe AS LONG AS the binary version matches the base image.
+#
+# Version match: the base `devlikeapro/waha:gows` (2026.6.2) ships gows built
+# from whatsmeow commit pinned by gows-plus v1.0.42 — exactly what the builder
+# stage below produces, so there is no proto mismatch.
+#
+# Build:
+#   docker build -f docker/Dockerfile.gows-fix -t <you>/waha:gows-463fix .
+ARG GOLANG_IMAGE_TAG=1.25-bookworm
+ARG BASE_IMAGE=devlikeapro/waha:gows
+
+#
+# Builder: compile the patched gows binary from source (same as the main
+# Dockerfile's gows stage). The gows-plus tag comes from waha.config.json and
+# the whatsmeow fork commit is read from gows-plus' own go.mod replace, so the
+# two stay in sync with whatever the base image was built from.
+#
+FROM golang:${GOLANG_IMAGE_TAG} AS gows
+ENV GOTOOLCHAIN=auto
+ENV GOFLAGS=-mod=mod
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends jq git build-essential protobuf-compiler libvips-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN go install google.golang.org/protobuf/cmd/protoc-gen-go@latest && \
+    go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+
+COPY waha.config.json /tmp/waha.config.json
+COPY docker/gows/whatsmeow-463-cold-contact.patch /tmp/whatsmeow.patch
+RUN \
+    GOWS_REPO=$(jq -r '.waha.gows.repo' /tmp/waha.config.json) && \
+    GOWS_REF=$(jq -r '.waha.gows.ref' /tmp/waha.config.json) && \
+    git clone --depth 1 --branch "${GOWS_REF}" "https://github.com/${GOWS_REPO}.git" /go/gows && \
+    WM_REPLACE=$(grep -E '^replace[[:space:]]+go.mau.fi/whatsmeow' /go/gows/src/go.mod | head -1) && \
+    WM_REPO=$(echo "${WM_REPLACE}" | awk '{print $4}') && \
+    WM_COMMIT=$(echo "${WM_REPLACE}" | awk '{print $5}' | sed -E 's/.*-([0-9a-f]+)$/\1/') && \
+    echo "Building gows ${GOWS_REF} against ${WM_REPO}@${WM_COMMIT} (patched)" && \
+    git clone "https://${WM_REPO}.git" /go/whatsmeow && \
+    git -C /go/whatsmeow checkout "${WM_COMMIT}" && \
+    git -C /go/whatsmeow apply /tmp/whatsmeow.patch && \
+    git -C /go/whatsmeow --no-pager diff --stat HEAD && \
+    cd /go/gows/src && go mod edit -replace go.mau.fi/whatsmeow=/go/whatsmeow && \
+    cd /go/gows && make build-proto && make build && \
+    test -x /go/gows/bin/gows
+
+#
+# Final: official public WAHA image with the patched binary swapped in.
+#
+FROM ${BASE_IMAGE}
+COPY --from=gows /go/gows/bin/gows /app/gows

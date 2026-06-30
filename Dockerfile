@@ -1,5 +1,5 @@
 ARG NODE_IMAGE_TAG=24.11-bookworm-slim
-ARG GOLANG_IMAGE_TAG=1.24-bookworm
+ARG GOLANG_IMAGE_TAG=1.25-bookworm
 
 #
 # Build
@@ -68,32 +68,42 @@ RUN \
 #
 # GOWS
 #
+# Instead of downloading the prebuilt gows release, we build it from source so
+# we can patch the bundled whatsmeow fork (fixes error 463 on cold contacts —
+# see docker/gows/whatsmeow-463-cold-contact.patch). The gows.ref in
+# waha.config.json is used as the gows-plus git tag, and the whatsmeow fork
+# commit is read from gows-plus' own go.mod replace directive so the two stay
+# in sync automatically.
 FROM golang:${GOLANG_IMAGE_TAG} AS gows
+ENV GOTOOLCHAIN=auto
+ENV GOFLAGS=-mod=mod
 
-# jq to parse json
-RUN apt-get update && apt-get install -y jq && rm -rf /var/lib/apt/lists/*
-
-# install protoc
+# jq to parse waha.config.json, git to fetch sources, protoc + libvips-dev to build
 RUN apt-get update && \
-    apt-get install protobuf-compiler -y
+    apt-get install -y --no-install-recommends jq git build-essential protobuf-compiler libvips-dev && \
+    rm -rf /var/lib/apt/lists/*
 
-# Image processing for thumbnails
-RUN apt-get update  \
-    && apt-get install -y libvips-dev \
-    && rm -rf /var/lib/apt/lists/*
+# protobuf / gRPC code generators (same as gows-plus' own Dockerfile)
+RUN go install google.golang.org/protobuf/cmd/protoc-gen-go@latest && \
+    go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
 
 COPY waha.config.json /tmp/waha.config.json
-WORKDIR /go/gows
+COPY docker/gows/whatsmeow-463-cold-contact.patch /tmp/whatsmeow.patch
 RUN \
-    GOWS_GITHUB_REPO=$(jq -r '.waha.gows.repo' /tmp/waha.config.json) && \
-    GOWS_SHA=$(jq -r '.waha.gows.ref' /tmp/waha.config.json) && \
-    ARCH=$(uname -m) && \
-    if [ "$ARCH" = "x86_64" ]; then ARCH="amd64"; \
-    elif [ "$ARCH" = "aarch64" ]; then ARCH="arm64"; \
-    else echo "Unsupported architecture: $ARCH" && exit 1; fi && \
-    mkdir -p /go/gows/bin && \
-    wget -O /go/gows/bin/gows https://github.com/${GOWS_GITHUB_REPO}/releases/download/${GOWS_SHA}/gows-${ARCH} && \
-    chmod +x /go/gows/bin/gows
+    GOWS_REPO=$(jq -r '.waha.gows.repo' /tmp/waha.config.json) && \
+    GOWS_REF=$(jq -r '.waha.gows.ref' /tmp/waha.config.json) && \
+    git clone --depth 1 --branch "${GOWS_REF}" "https://github.com/${GOWS_REPO}.git" /go/gows && \
+    WM_REPLACE=$(grep -E '^replace[[:space:]]+go.mau.fi/whatsmeow' /go/gows/src/go.mod | head -1) && \
+    WM_REPO=$(echo "${WM_REPLACE}" | awk '{print $4}') && \
+    WM_COMMIT=$(echo "${WM_REPLACE}" | awk '{print $5}' | sed -E 's/.*-([0-9a-f]+)$/\1/') && \
+    echo "Building gows ${GOWS_REF} against ${WM_REPO}@${WM_COMMIT} (patched)" && \
+    git clone "https://${WM_REPO}.git" /go/whatsmeow && \
+    git -C /go/whatsmeow checkout "${WM_COMMIT}" && \
+    git -C /go/whatsmeow apply /tmp/whatsmeow.patch && \
+    git -C /go/whatsmeow --no-pager diff --stat HEAD && \
+    cd /go/gows/src && go mod edit -replace go.mau.fi/whatsmeow=/go/whatsmeow && \
+    cd /go/gows && make build-proto && make build && \
+    test -x /go/gows/bin/gows
 
 
 #
